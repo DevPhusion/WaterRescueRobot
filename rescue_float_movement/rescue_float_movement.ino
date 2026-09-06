@@ -3,15 +3,15 @@
   Board: VIA Banh Mi (ESP32-WROVER) + VIA Motorshield (PCA9685 + TA6586 H-bridges)
 
   Behavior:
-    - Forward (D-pad Up OR left stick Up): both motors (MT3 + MT4) ramp up together.
-    - Left    (D-pad Left OR left stick Left): MT4 ramps up, MT3 is actively braked.
-    - Right   (D-pad Right OR left stick Right): MT3 ramps up, MT4 is actively braked.
+    - Forward (D-pad Up OR left stick Up): both motors (MT1 + MT2) ramp up together.
+    - Left    (D-pad Left OR left stick Left): MT2 ramps up, MT1 is actively braked.
+    - Right   (D-pad Right OR left stick Right): MT1 ramps up, MT2 is actively braked.
     - Down (D-pad Down / stick Down), or releasing all inputs: whatever is running
       decelerates back to 0 at the same rate it accelerated.
 
   Hardware mapping (confirmed against schematic + netlist):
-    MT3 -> PCA9685 channel 10 (BI / backward input), channel 11 (FI / forward input)
-    MT4 -> PCA9685 channel 12 (BI / backward input), channel 13 (FI / forward input)
+    MT1 -> PCA9685 channel 14 (BI / backward input), channel 15 (FI / forward input)
+    MT2 -> PCA9685 channel 8 (BI / backward input), channel 9 (FI / forward input)
 
   TA6586 truth table (per datasheet):
     FI=H, BI=L -> spins "forward" (this is the direction we use for driving)
@@ -43,20 +43,20 @@ PS2X ps2x;
 // ---------------- PCA9685 / motor shield ----------------
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();  // default I2C address 0x40
 
-const uint8_t MT3_BI_CH = 10;  // MT3 backward-input channel
-const uint8_t MT3_FI_CH = 11;  // MT3 forward-input channel
-const uint8_t MT4_BI_CH = 12;  // MT4 backward-input channel
-const uint8_t MT4_FI_CH = 13;  // MT4 forward-input channel
+const uint8_t MT1_BI_CH = 14;  // MT1 backward-input channel
+const uint8_t MT1_FI_CH = 15;  // MT1 forward-input channel
+const uint8_t MT2_BI_CH = 8;   // MT2 backward-input channel
+const uint8_t MT2_FI_CH = 9;   // MT2 forward-input channel
 
 // If a motor spins the "wrong" physical direction once tested, flip its flag to true.
 // This swaps which channel acts as BI vs FI for that motor, without touching any other logic.
-bool invertMotorMT3 = false;
-bool invertMotorMT4 = false;
+bool invertMotorMT1 = false;
+bool invertMotorMT2 = false;
 
 // ---------------- Speed ramp settings ----------------
-const uint16_t START_PWM = 700;            // PWM applied the instant a direction is first triggered
+const uint16_t START_PWM = 700;             // PWM applied the instant a direction is first triggered
 const uint16_t MAX_PWM   = 1000;             // full-speed cap
-const uint16_t BRAKE_PWM = 2800;             // both channels high = active short-brake
+const uint16_t BRAKE_PWM = 2400;             // both channels high = active short-brake
 const unsigned long RAMP_TIME_MS = 3000;     // time to go from START_PWM to MAX_PWM
 // PWM units per millisecond; same rate is used for acceleration and deceleration
 const float RAMP_RATE = (float)(MAX_PWM - START_PWM) / (float)RAMP_TIME_MS;
@@ -71,8 +71,8 @@ const int STICK_CENTER = 128;
 const int STICK_DEADZONE = 64;
 
 // ---------------- Current commanded speed per motor (0..MAX_PWM) ----------------
-float speedMT3 = 0;
-float speedMT4 = 0;
+float speedMT1 = 0;
+float speedMT2 = 0;
 
 enum DriveMode { MODE_NONE, MODE_FORWARD, MODE_LEFT, MODE_RIGHT };
 
@@ -88,8 +88,8 @@ void setup() {
   Wire.setClock(400000);
 
   // make sure both motors are off at boot, before anything else can command them
-  coastMotor(MT3_BI_CH, MT3_FI_CH);
-  coastMotor(MT4_BI_CH, MT4_FI_CH);
+  coastMotor(MT1_BI_CH, MT1_FI_CH);
+  coastMotor(MT2_BI_CH, MT2_FI_CH);
 
   // --- PS2 controller init ---
   int error = -1;
@@ -119,22 +119,22 @@ void loop() {
 
   DriveMode mode = readDriveMode();
 
-  bool mt3Driving = (mode == MODE_FORWARD || mode == MODE_RIGHT);
-  bool mt3Braking = (mode == MODE_LEFT);
-  bool mt4Driving = (mode == MODE_FORWARD || mode == MODE_LEFT);
-  bool mt4Braking = (mode == MODE_RIGHT);
+  bool mt1Driving = (mode == MODE_FORWARD || mode == MODE_RIGHT);
+  bool mt1Braking = (mode == MODE_LEFT);
+  bool mt2Driving = (mode == MODE_FORWARD || mode == MODE_LEFT);
+  bool mt2Braking = (mode == MODE_RIGHT);
 
-  updateMotor(mt3Driving, mt3Braking, speedMT3, MT3_BI_CH, MT3_FI_CH, invertMotorMT3, dt);
-  updateMotor(mt4Driving, mt4Braking, speedMT4, MT4_BI_CH, MT4_FI_CH, invertMotorMT4, dt);
+  updateMotor(mt1Driving, mt1Braking, speedMT1, MT1_BI_CH, MT1_FI_CH, invertMotorMT1, dt);
+  updateMotor(mt2Driving, mt2Braking, speedMT2, MT2_BI_CH, MT2_FI_CH, invertMotorMT2, dt);
 
   Serial.print("Mode: ");
   Serial.print(modeName(mode));
-  Serial.print("  MT3 PWM: ");
-  Serial.print((int)speedMT3);
-  Serial.print(mt3Braking ? " (BRAKE)" : "");
-  Serial.print("  MT4 PWM: ");
-  Serial.print((int)speedMT4);
-  Serial.println(mt4Braking ? " (BRAKE)" : "");
+  Serial.print("  MT1 PWM: ");
+  Serial.print((int)speedMT1);
+  Serial.print(mt1Braking ? " (BRAKE)" : "");
+  Serial.print("  MT2 PWM: ");
+  Serial.print((int)speedMT2);
+  Serial.println(mt2Braking ? " (BRAKE)" : "");
 }
 
 // Reads D-pad + left analog stick and resolves them into a single drive mode.
@@ -189,7 +189,6 @@ void coastMotor(uint8_t biCh, uint8_t fiCh) {
   pwm.setPin(biCh, 0);
   pwm.setPin(fiCh, 0);
 }
-
 
 const char* modeName(DriveMode m) {
   switch (m) {

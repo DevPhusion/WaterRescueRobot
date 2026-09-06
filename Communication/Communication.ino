@@ -1,60 +1,36 @@
 /*
   ============================================================
-  ROBOT MAIN - GOP 2 CHUC NANG TREN 1 MACH ESP32:
-    1) BO DAM 2 CHIEU (WiFi UDP + I2S mic/loa) - RECEIVER
-    2) DIEU KHIEN DI CHUYEN (tay PS2 + PCA9685 + TA6586)
+  BO DAM 2 CHIEU - THIET BI: ROBOT (RECEIVER) - SMOOTHED AUDIO
   ============================================================
-  KIEN TRUC:
-  Audio walkie-talkie co nhieu vong while() CHAN (blocking) toi
-  ~1 giay moi lan (doc I2S, gui/nhan UDP). Neu nhet thang vao
-  loop() chung voi dieu khien dong co, robot se "dung hinh",
-  khong phan hoi tay cam trong luc dang noi/nghe.
-
-  => Giai phap: dung 2 LOI (core) cua ESP32.
-     - CORE 1 (loop() mac dinh cua Arduino): dieu khien dong co,
-       chay 50Hz, KHONG bi chan boi audio.
-     - CORE 0 (task rieng do code nay tao ra bang FreeRTOS):
-       toan bo logic bo dam 2 chieu (WiFi/UDP/I2S), y het logic
-       goc, chi bọc trong vong for(;;) vo han.
-
-  PIN VA CONFIG GIU NGUYEN 100% TU 2 FILE GOC - KHONG DOI GI:
-    - Audio (ROBOT/RECEIVER): GPIO 32, 25, 36, 2, 39 (PTT, INPUT thuong)
-    - PS2:   GPIO 12, 13, 14, 15
-    - I2C (PCA9685): GPIO 21 (SDA), 22 (SCL) - mac dinh ESP32
-  Khong co xung dot chan giua 2 he thong.
-
-  FIX LOI BIEN DICH (so voi ban truoc):
-  Enum I2SMode va enum DriveMode ca hai deu co thanh vien ten
-  "MODE_NONE" -> trung ten trong C++ (unscoped enum chia se
-  chung namespace bao quanh) -> loi "does not name a type" /
-  "conflicts with a previous declaration".
-  => Da doi ten cac thanh vien cua DriveMode:
-     MODE_NONE/MODE_FORWARD/MODE_LEFT/MODE_RIGHT
-     -> DRIVE_NONE/DRIVE_FORWARD/DRIVE_LEFT/DRIVE_RIGHT
-  Enum I2SMode giu nguyen khong doi.
-
-  FIX LOI BIEN DICH LAN 2 (loi "DriveMode does not name a type"):
-  Arduino IDE tu dong chen prototype cho MOI ham len dau file,
-  TRUOC ca khi enum DriveMode duoc dinh nghia trong file. Da them
-  prototype thu cong cho readDriveMode() va modeName() ngay sau
-  enum, de Arduino khong tu sinh ban prototype sai vi tri nua.
-  ============================================================
+  Changes vs original:
+    - Added a small jitter buffer between UDP receive and I2S
+      playback so network timing jitter doesn't cause audio
+      underruns/clicks.
+    - Serial debug prints gated behind DEBUG_AUDIO (off by
+      default) since Serial.printf() blocks the loop for
+      several ms at 115200 baud, which was stalling audio.
+    - Slightly larger DMA buffer count for extra slack.
 */
 
+#include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include "driver/i2s.h"
-#include <Wire.h>
-#include <Adafruit_PWMServoDriver.h>
-#include <PS2X_lib.h>
+#include <cstring>
+#include <math.h>
 
-// ============================================================
-// ============  PHAN 1: BO DAM 2 CHIEU (AUDIO)  =============
-// ============================================================
+// ================== DEBUG ==================
+#define DEBUG_AUDIO 0   // set to 1 to re-enable verbose Serial logging
 
 // ================== CAU HINH WIFI ==================
-const char* WIFI_SSID     = "Redmi Note 13 Pro 5G";
-const char* WIFI_PASSWORD = "Hailam09";
+
+//const char* WIFI_SSID     = "Redmi Note 13 Pro 5G";
+//const char* WIFI_PASSWORD = "Hailam09";
+
+const char* WIFI_SSID     = "A06 của Phú";
+const char* WIFI_PASSWORD = "Chiphuhang123";
+
+
 
 const uint16_t UDP_PORT = 3333;
 IPAddress broadcastIP(255, 255, 255, 255);
@@ -75,8 +51,11 @@ WiFiUDP udp;
 #define PTT_PIN        39   // active HIGH
 
 // ================== CAU HINH AM THANH ==================
+#define AUDIO_SHIFT 16 
+
 #define SAMPLE_RATE         16000
 #define DMA_BUF_LEN         256
+#define DMA_BUF_COUNT       6      // was 4 - a bit more slack
 #define SAMPLES_PER_CHUNK   128
 
 int16_t sampleBuffer[SAMPLES_PER_CHUNK];
@@ -84,6 +63,67 @@ int16_t sampleBuffer[SAMPLES_PER_CHUNK];
 enum I2SMode { MODE_NONE, MODE_MIC_RX, MODE_SPEAKER_TX };
 I2SMode currentI2SMode = MODE_NONE;
 
+// ================== JITTER BUFFER (PLAYBACK SMOOTHING) ==================
+#define JITTER_SLOTS      8   // ~64ms max buffered at 8ms/slot
+#define PREBUFFER_SLOTS   3   // ~24ms buffered before playback starts
+
+int16_t  jitterBuf[JITTER_SLOTS][SAMPLES_PER_CHUNK];
+uint16_t jitterLen[JITTER_SLOTS];
+int jHead = 0, jTail = 0, jCount = 0;
+bool playbackStarted = false;
+
+// ================== FORWARD DECLARATIONS ==================
+// (needed in a .cpp file - the Arduino IDE normally auto-generates
+// these for .ino files, but a plain .cpp build needs them explicit)
+void jitterReset();
+void jitterPush(const int16_t* data, int len);
+bool jitterPop(int16_t** dataOut, uint16_t* lenOut);
+void switchToMicMode();
+void switchToSpeakerMode();
+void setup();
+void loop();
+
+int16_t softLimit(int32_t s) {
+  const int32_t THRESHOLD = 26000; // start soft-limiting before the hard ceiling
+  const float KNEE = 4000.0f;
+  if (s > THRESHOLD) {
+    s = THRESHOLD + (int32_t)(KNEE * tanhf((s - THRESHOLD) / KNEE));
+  } else if (s < -THRESHOLD) {
+    s = -THRESHOLD + (int32_t)(KNEE * tanhf((s + THRESHOLD) / KNEE));
+  }
+  if (s > 32767) s = 32767;
+  if (s < -32768) s = -32768;
+  return (int16_t)s;
+}
+
+// ================== JITTER BUFFER IMPL ==================
+void jitterReset() {
+  jHead = jTail = jCount = 0;
+  playbackStarted = false;
+}
+
+void jitterPush(const int16_t* data, int len) {
+  if (jCount >= JITTER_SLOTS) {
+    // Buffer full: drop the oldest slot to keep latency bounded
+    jTail = (jTail + 1) % JITTER_SLOTS;
+    jCount--;
+  }
+  memcpy(jitterBuf[jHead], data, len * sizeof(int16_t));
+  jitterLen[jHead] = (uint16_t)len;
+  jHead = (jHead + 1) % JITTER_SLOTS;
+  jCount++;
+}
+
+bool jitterPop(int16_t** dataOut, uint16_t* lenOut) {
+  if (jCount == 0) return false;
+  *dataOut = jitterBuf[jTail];
+  *lenOut  = jitterLen[jTail];
+  jTail = (jTail + 1) % JITTER_SLOTS;
+  jCount--;
+  return true;
+}
+
+// ================== I2S MODE SWITCHING ==================
 void switchToMicMode() {
   if (currentI2SMode == MODE_MIC_RX) return;
   if (currentI2SMode != MODE_NONE) {
@@ -96,7 +136,7 @@ void switchToMicMode() {
     .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 4,
+    .dma_buf_count = DMA_BUF_COUNT,
     .dma_buf_len = DMA_BUF_LEN,
     .use_apll = false,
     .tx_desc_auto_clear = false,
@@ -127,7 +167,7 @@ void switchToSpeakerMode() {
     .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 4,
+    .dma_buf_count = DMA_BUF_COUNT,
     .dma_buf_len = DMA_BUF_LEN,
     .use_apll = false,
     .tx_desc_auto_clear = true,
@@ -146,239 +186,9 @@ void switchToSpeakerMode() {
   Serial.println("[I2S] Chuyen sang che do LOA (TX)");
 }
 
-// Mot lan lap cua logic bo dam - y het noi dung ben trong loop() goc
-// cua file receiver, chi doi ten thanh ham rieng de goi trong vong
-// for(;;) cua task audio.
-void audioLoopOnce() {
-  if (digitalRead(PTT_PIN) == HIGH) {
-    Serial.println("[ROBOT] Bat dau phat (Started transmitting)");
-    switchToMicMode();
-
-    unsigned long start_time = millis();
-    int packetCounter = 0;
-    while (millis() - start_time < 1000 || digitalRead(PTT_PIN) == HIGH) {
-      size_t bytesRead = 0;
-      int32_t rawBuffer[SAMPLES_PER_CHUNK];
-      i2s_read(I2S_PORT, rawBuffer, sizeof(rawBuffer), &bytesRead, portMAX_DELAY);
-      int samplesRead = bytesRead / sizeof(int32_t);
-
-      int32_t maxAmp = 0;
-      int32_t minAmp = 0;
-      long sumAbs = 0;
-      for (int i = 0; i < samplesRead; i++) {
-        // FIXED: Chuyen tu >> 11 sang >> 14 de chong re tieng
-        int32_t s = rawBuffer[i] >> 14;
-        if (s > 32767) s = 32767;
-        if (s < -32768) s = -32768;
-        sampleBuffer[i] = (int16_t)s;
-
-        if (s > maxAmp) maxAmp = s;
-        if (s < minAmp) minAmp = s;
-        sumAbs += abs(s);
-      }
-      long avgAbs = (samplesRead > 0) ? (sumAbs / samplesRead) : 0;
-
-      udp.beginPacket(broadcastIP, UDP_PORT);
-      udp.write((uint8_t*)sampleBuffer, samplesRead * sizeof(int16_t));
-      udp.endPacket();
-
-      packetCounter++;
-      if (packetCounter % 10 == 0) {
-        Serial.printf("[MIC] Goi %d | samplesRead=%d | minAmp=%ld maxAmp=%ld avgAbs=%ld | ",
-                      packetCounter, samplesRead, (long)minAmp, (long)maxAmp, avgAbs);
-        Serial.print("mau dau: ");
-        for (int i = 0; i < 5 && i < samplesRead; i++) {
-          Serial.printf("%d ", sampleBuffer[i]);
-        }
-        Serial.println();
-      }
-    }
-    Serial.println("[ROBOT] Ket thuc phat (Finished transmitting)");
-  }
-
-  Serial.println("[ROBOT] Bat dau nhan (Started Receiving)");
-  switchToSpeakerMode();
-
-  unsigned long start_time = millis();
-  while (millis() - start_time < 1000 || digitalRead(PTT_PIN) == LOW) {
-    int packetSize = udp.parsePacket();
-    if (packetSize > 0) {
-      IPAddress senderIP = udp.remoteIP();
-      int len = udp.read((uint8_t*)sampleBuffer, sizeof(sampleBuffer));
-
-      if (senderIP != WiFi.localIP()) {
-        size_t bytesWritten = 0;
-        i2s_write(I2S_PORT, sampleBuffer, len, &bytesWritten, portMAX_DELAY);
-      }
-    } else {
-      delay(2);
-    }
-  }
-  Serial.println("[ROBOT] Ket thuc nhan (Finished Receiving)");
-}
-
-// Task FreeRTOS chay rieng tren CORE 0 - chi lam viec voi audio,
-// khong bao gio dung yen (for(;;) vo han).
-void audioTask(void *pvParameters) {
-  for (;;) {
-    audioLoopOnce();
-    // Nhuong CPU 1 tick cho scheduler, tranh trigger watchdog trong
-    // cac truong hop bat thuong (vd mat WiFi lien tuc parsePacket=0).
-    vTaskDelay(1);
-  }
-}
-
-// ============================================================
-// ==========  PHAN 2: DIEU KHIEN DI CHUYEN (PS2)  ============
-// ============================================================
-/*
-  Board: VIA Banh Mi (ESP32-WROVER) + VIA Motorshield (PCA9685 + TA6586 H-bridges)
-
-  Hanh vi:
-    - Forward (D-pad Up hoac left stick Up): ca 2 dong co (MT3+MT4) tang toc cung luc.
-    - Left    (D-pad Left hoac left stick Left): MT4 tang toc, MT3 bi phanh chu dong.
-    - Right   (D-pad Right hoac left stick Right): MT3 tang toc, MT4 bi phanh chu dong.
-    - Down (D-pad Down / stick Down), hoac tha het cac nut: dong co dang chay se
-      giam toc ve 0 voi cung toc do luc tang toc.
-
-  MT3 -> PCA9685 channel 10 (BI), channel 11 (FI)
-  MT4 -> PCA9685 channel 12 (BI), channel 13 (FI)
-
-  TA6586 truth table:
-    FI=H, BI=L -> quay "forward" (dung de lai xe)
-    FI=L, BI=H -> quay "backward" (khong dung trong module nay)
-    FI=H, BI=H -> phanh chu dong (short-brake)
-    FI=L, BI=L -> tha troi (coast)
-
-  Thu vien can cai truoc khi nap:
-    - Adafruit PWM Servo Driver Library
-    - PS2X_lib, ban fork tuong thich ESP32:
-      https://github.com/makerviet/Arduino-PS2X-ESP32-Makerbot
-
-  QUAN TRONG: rut bo thu PS2 truoc khi nap firmware moi, giong huong dan
-  cua board VIA.
-*/
-
-// ---------------- Chan tay cam PS2 ----------------
-#define PS2_DAT 12  // MISO
-#define PS2_CMD 13  // MOSI
-#define PS2_SEL 15  // SS / Attention
-#define PS2_CLK 14  // SCK
-
-PS2X ps2x;
-
-// ---------------- PCA9685 / motor shield ----------------
-Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();  // dia chi I2C mac dinh 0x40
-
-const uint8_t MT3_BI_CH = 10;
-const uint8_t MT3_FI_CH = 11;
-const uint8_t MT4_BI_CH = 12;
-const uint8_t MT4_FI_CH = 13;
-
-// Neu 1 dong co quay "sai" chieu vat ly sau khi test, doi flag nay thanh true.
-bool invertMotorMT3 = false;
-bool invertMotorMT4 = false;
-
-// ---------------- Cau hinh toc do ramp ----------------
-const uint16_t START_PWM = 1400;
-const uint16_t MAX_PWM   = 4095;
-const uint16_t BRAKE_PWM = 4095;
-const unsigned long RAMP_TIME_MS = 3000;
-const float RAMP_RATE = (float)(MAX_PWM - START_PWM) / (float)RAMP_TIME_MS;
-
-// ---------------- Timing vong dieu khien ----------------
-const unsigned long CONTROL_INTERVAL_MS = 20;  // ~50Hz
-unsigned long lastControlTime = 0;
-
-// ---------------- Deadzone can stick ----------------
-const int STICK_CENTER = 128;
-const int STICK_DEADZONE = 64;
-
-// ---------------- Toc do dang lenh cho tung dong co ----------------
-float speedMT3 = 0;
-float speedMT4 = 0;
-
-// Da doi ten cac thanh vien de tranh trung "MODE_NONE" voi enum I2SMode
-// o tren (I2SMode va DriveMode deu la unscoped enum, chia se chung
-// namespace bao quanh -> trung ten se gay loi bien dich).
-enum DriveMode { DRIVE_NONE, DRIVE_FORWARD, DRIVE_LEFT, DRIVE_RIGHT };
-
-// QUAN TRONG: Arduino IDE tu dong chen "function prototype" cho MOI ham
-// len DAU file (ngay sau cac dong #include), TRUOC ca khi enum DriveMode
-// o tren duoc nhin thay. Vi 2 ham ben duoi tra ve/nhan kieu DriveMode,
-// prototype tu sinh cua Arduino se bi dat truoc enum -> loi "DriveMode
-// does not name a type". Khai bao thu cong prototype ngay tai day (sau
-// khi enum da duoc dinh nghia) de Arduino KHONG tu sinh ban loi nua.
-DriveMode readDriveMode();
-const char* modeName(DriveMode m);
-
-DriveMode readDriveMode() {
-  bool up    = ps2x.Button(PSB_PAD_UP)    || (ps2x.Analog(PSS_LY) < (STICK_CENTER - STICK_DEADZONE));
-  bool down  = ps2x.Button(PSB_PAD_DOWN)  || (ps2x.Analog(PSS_LY) > (STICK_CENTER + STICK_DEADZONE));
-  bool left  = ps2x.Button(PSB_PAD_LEFT)  || (ps2x.Analog(PSS_LX) < (STICK_CENTER - STICK_DEADZONE));
-  bool right = ps2x.Button(PSB_PAD_RIGHT) || (ps2x.Analog(PSS_LX) > (STICK_CENTER + STICK_DEADZONE));
-
-  if (down) return DRIVE_NONE;
-  if (up) return DRIVE_FORWARD;
-  if (left && right) return DRIVE_NONE;
-  if (left) return DRIVE_LEFT;
-  if (right) return DRIVE_RIGHT;
-  return DRIVE_NONE;
-}
-
-void updateMotor(bool isDriving, bool isBraking, float &speed, uint8_t biCh, uint8_t fiCh,
-                  bool invert, unsigned long dt) {
-  uint8_t BI = invert ? fiCh : biCh;
-  uint8_t FI = invert ? biCh : fiCh;
-
-  if (isBraking) {
-    speed = 0;
-    pwm.setPin(BI, BRAKE_PWM);
-    pwm.setPin(FI, BRAKE_PWM);
-    return;
-  }
-
-  if (isDriving) {
-    if (speed <= 0) {
-      speed = START_PWM;
-    } else {
-      speed += RAMP_RATE * dt;
-      if (speed > MAX_PWM) speed = MAX_PWM;
-    }
-  } else {
-    if (speed > 0) {
-      speed -= RAMP_RATE * dt;
-      if (speed < 0) speed = 0;
-    }
-  }
-
-  pwm.setPin(BI, 0);
-  pwm.setPin(FI, (uint16_t)speed);
-}
-
-void coastMotor(uint8_t biCh, uint8_t fiCh) {
-  pwm.setPin(biCh, 0);
-  pwm.setPin(fiCh, 0);
-}
-
-const char* modeName(DriveMode m) {
-  switch (m) {
-    case DRIVE_FORWARD: return "FORWARD";
-    case DRIVE_LEFT:     return "LEFT";
-    case DRIVE_RIGHT:    return "RIGHT";
-    default:             return "NONE/DECEL";
-  }
-}
-
-// ============================================================
-// ====================  SETUP / LOOP  =======================
-// ============================================================
-
 void setup() {
   Serial.begin(115200);
   delay(1000);
-
-  // ---------- Khoi tao audio (giu nguyen y het file goc) ----------
   pinMode(PTT_PIN, INPUT);
 
   WiFi.mode(WIFI_STA);
@@ -399,74 +209,91 @@ void setup() {
 
   switchToSpeakerMode();
 
-  // ---------- Khoi tao PCA9685 (dong co) ----------
-  Wire.begin();  // SDA=21, SCL=22 mac dinh ESP32
-  pwm.begin();
-  pwm.setOscillatorFrequency(27000000);
-  pwm.setPWMFreq(50);
-  Wire.setClock(400000);
-
-  coastMotor(MT3_BI_CH, MT3_FI_CH);
-  coastMotor(MT4_BI_CH, MT4_FI_CH);
-
-  // ---------- Khoi tao tay cam PS2 ----------
-  int error = -1;
-  for (int i = 0; i < 10; i++) {
-    delay(1000);
-    error = ps2x.config_gamepad(PS2_CLK, PS2_CMD, PS2_SEL, PS2_DAT, false, false);
-    Serial.print(".");
-    if (!error) break;
-  }
-  Serial.println();
-  if (error) {
-    Serial.println("PS2 controller NOT connected - check wiring/power. Motors will stay idle.");
-  } else {
-    Serial.println("PS2 controller connected.");
-  }
-
-  // ---------- Tao task audio rieng tren CORE 0 ----------
-  // loop() mac dinh cua Arduino chay tren CORE 1 se lo dieu khien dong co.
-  xTaskCreatePinnedToCore(
-    audioTask,      // ham task
-    "AudioTask",    // ten task (debug)
-    8192,           // stack size (byte)
-    NULL,           // tham so truyen vao
-    1,              // priority
-    NULL,           // handle (khong can giu)
-    0               // pin vao CORE 0
-  );
-
-  Serial.println("=== [ROBOT] SETUP HOAN TAT: AUDIO (core 0) + MOTOR (core 1) ===");
+  Serial.println("=== [ROBOT] SETUP HOAN TAT ===");
 }
 
-// loop() chay tren CORE 1 - CHI lo dieu khien dong co, khong bao gio bi
-// audio lam nghen vi audio chay o task rieng tren core 0.
 void loop() {
-  unsigned long now = millis();
-  if (now - lastControlTime < CONTROL_INTERVAL_MS) {
-    return;
+  // ---------------- TRANSMIT (PTT held) ----------------
+  if (digitalRead(PTT_PIN) == HIGH) {
+    Serial.println("[ROBOT] Bat dau phat (Started transmitting)");
+    switchToMicMode();
+
+    unsigned long start_time = millis();
+    int packetCounter = 0;
+    while (millis() - start_time < 1000 || digitalRead(PTT_PIN) == HIGH) {
+      size_t bytesRead = 0;
+      int32_t rawBuffer[SAMPLES_PER_CHUNK];
+      i2s_read(I2S_PORT, rawBuffer, sizeof(rawBuffer), &bytesRead, portMAX_DELAY);
+      int samplesRead = bytesRead / sizeof(int32_t);
+
+      for (int i = 0; i < samplesRead; i++) {
+        int32_t s = rawBuffer[i] >> AUDIO_SHIFT;
+        sampleBuffer[i] = softLimit(s);
+      }
+
+      udp.beginPacket(broadcastIP, UDP_PORT);
+      udp.write((uint8_t*)sampleBuffer, samplesRead * sizeof(int16_t));
+      udp.endPacket();
+
+      packetCounter++;
+#if DEBUG_AUDIO
+      if (packetCounter % 20 == 0) {
+        Serial.printf("[MIC] Goi %d | samplesRead=%d\n", packetCounter, samplesRead);
+      }
+#endif
+    }
+    Serial.println("[ROBOT] Ket thuc phat (Finished transmitting)");
   }
-  unsigned long dt = now - lastControlTime;
-  lastControlTime = now;
 
-  ps2x.read_gamepad(false, false);
+  // ---------------- RECEIVE (PTT released) ----------------
+  Serial.println("[ROBOT] Bat dau nhan (Started Receiving)");
+  switchToSpeakerMode();
+  jitterReset();
 
-  DriveMode mode = readDriveMode();
+  unsigned long start_time = millis();
+#if DEBUG_AUDIO
+  int recvCounter = 0;
+#endif
+  while (millis() - start_time < 1000 || digitalRead(PTT_PIN) == LOW) {
 
-  bool mt3Driving = (mode == DRIVE_FORWARD || mode == DRIVE_RIGHT);
-  bool mt3Braking = (mode == DRIVE_LEFT);
-  bool mt4Driving = (mode == DRIVE_FORWARD || mode == DRIVE_LEFT);
-  bool mt4Braking = (mode == DRIVE_RIGHT);
+    // Drain ALL currently queued UDP packets into the jitter buffer.
+    // This decouples "when packets arrive" from "when we play them".
+    int packetSize;
+    while ((packetSize = udp.parsePacket()) > 0) {
+      IPAddress senderIP = udp.remoteIP();
+      int16_t tempBuf[SAMPLES_PER_CHUNK];
+      int len = udp.read((uint8_t*)tempBuf, sizeof(tempBuf));
+      if (senderIP != WiFi.localIP() && len > 0) {
+        jitterPush(tempBuf, len / sizeof(int16_t));
+      }
+    }
 
-  updateMotor(mt3Driving, mt3Braking, speedMT3, MT3_BI_CH, MT3_FI_CH, invertMotorMT3, dt);
-  updateMotor(mt4Driving, mt4Braking, speedMT4, MT4_BI_CH, MT4_FI_CH, invertMotorMT4, dt);
+    // Only start playback once we have a small pre-buffer built up
+    if (!playbackStarted && jCount >= PREBUFFER_SLOTS) {
+      playbackStarted = true;
+    }
 
-  Serial.print("Mode: ");
-  Serial.print(modeName(mode));
-  Serial.print("  MT3 PWM: ");
-  Serial.print((int)speedMT3);
-  Serial.print(mt3Braking ? " (BRAKE)" : "");
-  Serial.print("  MT4 PWM: ");
-  Serial.print((int)speedMT4);
-  Serial.println(mt4Braking ? " (BRAKE)" : "");
+    if (playbackStarted) {
+      int16_t* data;
+      uint16_t sampleCount;
+      if (jitterPop(&data, &sampleCount)) {
+        size_t bytesWritten = 0;
+        i2s_write(I2S_PORT, data, sampleCount * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
+#if DEBUG_AUDIO
+        recvCounter++;
+        if (recvCounter % 20 == 0) {
+          Serial.printf("[SPK] Da phat %d goi | buffer=%d\n", recvCounter, jCount);
+        }
+#endif
+      } else {
+        // Ran out of buffered audio - wait for it to refill rather
+        // than writing directly and risking another underrun click
+        playbackStarted = false;
+        delay(1);
+      }
+    } else {
+      delay(1);
+    }
+  }
+  Serial.println("[ROBOT] Ket thuc nhan (Finished Receiving)");
 }
