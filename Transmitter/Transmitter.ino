@@ -28,6 +28,13 @@
      mot ban "mo dan" (fade-out) cua khoi am thanh tot gan nhat.
      Nghe se giong tieng rè nhe hon la mot tieng "cach" gian doan.
 
+  4) TX QUEUE (KHONG BO GOI KHI WIFI YEU) - xem chi tiet o phan
+     "CAP NHAT (TX QUEUE FIX)" ben duoi.
+
+  5) ROBUST-LINK FIX (ban nay) - xem chi tiet o phan rieng ben
+     duoi: 2 WiFiUDP object tach rieng RX/TX, goi lon hon + hang
+     doi lon hon, ep 802.11b, giam so lan retry trong task gui.
+
   Giao thuc goi tin (PHAI GIONG HET voi ben nhan/robot):
     - Goi HELLO: dung 2 byte  = uint16_t marker (0xFFFF). Chi de
       doi phuong hoc duoc IP cua minh, khong chua audio.
@@ -48,14 +55,85 @@
       luong. softLimit() van bao ve khoi vo tieng neu qua to; neu
       van chua du to, co the tang tiep so nay (thu tung buoc 0.5).
   ============================================================
+  CAP NHAT (TX QUEUE FIX):
+    VAN DE DA PHAT HIEN (tam xa bi gioi han ngay ca khi WiFi con
+    kha manh, va vo tieng HOAN TOAN thay vi chi tre khi khoang
+    cach tang len mot chut):
+      Truoc ban nay, ngay sau khi doc xong 1 khoi mau tu mic
+      (i2s_read), code goi udp.endPacket() NGAY LAP TUC. Ham nay
+      cuoi cung goi xuong esp_wifi_internal_tx() cua driver WiFi.
+      Driver co 1 hang doi NOI BO de giu cac frame dang cho duoc
+      phat song / dang retry o tang MAC. Khi song yeu, moi frame
+      can nhieu retry hon -> toc do "rut" frame ra khoi hang doi
+      noi bo cham lai. Nhung vong lap doc mic van "nhet" frame moi
+      vao dung nhip cu BAT KE WIFI THE NAO. Khi hang doi noi bo
+      day, esp_wifi_internal_tx() THAT BAI VA HUY FRAME NGAY,
+      hoan toan im lang (udp.endPacket() chi tra ve 0, khong throw,
+      khong cho doi, khong tu dong xep hang lai). Ket qua: chi can
+      WiFi yeu hon mot chut la mat am thanh ngay lap tuc, thay vi
+      chi bi tre nhe.
+
+    CACH SUA:
+      Tach rieng "toc do doc mic" (co dinh, do phan cung quyet
+      dinh) khoi "toc do thuc su gui duoc qua WiFi" (bien doi tuy
+      chat luong song) bang 1 hang doi FreeRTOS (txQueue) dat giua:
+        - loop() (doc mic) van chay dung nhip cu, nhung KHONG con
+          goi UDP truc tiep nua - chi day goi tin da doc duoc vao
+          txQueue (thao tac cuc nhanh, hau nhu khong bao gio chan).
+        - 1 task rieng (networkSendTask), chay tren core 0 doc lap
+          voi loop() (core 1), rut goi tin ra khoi txQueue va MOI
+          la noi thuc su goi udp.endPacket(). Neu WiFi dang yeu/
+          cham, task nay se gui cham hon -> txQueue day dan len ->
+          DO TRE tang len - CHU KHONG PHAI mat du lieu.
+      Chi khi txQueue DA day het thi moi bat dau bo - va se bo goi
+      CU NHAT trong hang doi de nhuong cho goi MOI vua thu am (uu
+      tien am thanh gan hien tai hon la am thanh da qua cu de con
+      y nghia), thay vi bo ngay goi vua doc duoc nhu truoc.
+  ============================================================
+  CAP NHAT (ROBUST-LINK FIX - ban nay):
+    Sau khi trien khai TX QUEUE FIX, hang doi van "sap" som hon
+    muc du kien khi song yeu di. Nguyen nhan va cach sua (giong
+    het ben robot, phai dong bo ca 2 thiet bi):
+
+    1) RACE CONDITION TREN CHUNG 1 WiFiUDP OBJECT (BUG THAT SU):
+       Ban truoc dung CHUNG 1 bien "udp" tu 2 task/luong khac
+       nhau: loop() (core 1) goi udp.parsePacket()/udp.read() de
+       NHAN, con networkSendTask (core 0) goi
+       udp.beginPacket()/udp.write()/udp.endPacket() de GUI. Mot
+       instance WiFiUDP duy nhat khong duoc thiet ke de goi dong
+       thoi tu 2 luong khac nhau - no co state noi bo (remote
+       IP/port dang gui, con tro buffer doc) bi ca 2 phia cung
+       sua doi, va rui ro dung do lai voi nhau cang cao khi song
+       yeu (endPacket() mat nhieu thoi gian hon vi nhieu MAC
+       retry).
+       => SUA: tach thanh 2 object WiFiUDP RIENG BIET - udpRx chi
+       dung de NHAN (bind vao UDP_PORT), udpTx chi dung de GUI.
+
+    2) GOI QUA NHO/QUA NHIEU LAM TANG CHI PHI TREN LIEN KET YEU:
+       => SUA: tang SAMPLES_PER_CHUNK (128 -> 256) de giam mot
+       nua so goi/giay, va tang TX_QUEUE_LEN de co nhieu du phong
+       thoi gian hon truoc khi phai bat dau bo goi cu.
+
+    3) EP TOC DO PHY THAP HON, BEN VUNG HON VOI KHOANG CACH:
+       => SUA: goi esp_wifi_set_protocol(WIFI_IF_STA,
+       WIFI_PROTOCOL_11B) sau khi ket noi WiFi thanh cong. PHAI
+       goi giong nhau O CA 2 THIET BI.
+
+    4) VONG LAP RETRY NGAY TRONG networkSendTask CONG DON DO TRE:
+       => SUA: giam MAX_SEND_RETRIES tu 5 xuong 2.
+  ============================================================
 */
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include "driver/i2s.h"
+#include "esp_wifi.h"   // esp_wifi_set_protocol() - xem "ROBUST-LINK FIX" #3
 #include <cstring>
 #include <math.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 
 // ================== DEBUG ==================
 #define DEBUG_AUDIO 0   // set to 1 to re-enable verbose Serial logging
@@ -67,14 +145,24 @@
 
 //Wifi ams
 
-const char* WIFI_SSID     = "Minh Phu";
-const char* WIFI_PASSWORD = "18062009";
+//const char* WIFI_SSID     = "Minh Phu";
+//const char* WIFI_PASSWORD = "18062009";
 
+const char* WIFI_SSID     = "A06 của Phú";
+const char* WIFI_PASSWORD = "Chiphuhang123";
 
 const uint16_t UDP_PORT = 3333;
 IPAddress broadcastIP(255, 255, 255, 255);
 
-WiFiUDP udp;
+// ================== ROBUST-LINK FIX #1: 2 WiFiUDP OBJECT RIENG ==========
+// udpRx: CHI dung de NHAN (parsePacket/read), chay trong loop() (core 1).
+// udpTx: CHI dung de GUI (beginPacket/write/endPacket), chay trong
+//        networkSendTask (core 0) va sendHello() (cung la 1 thao tac gui).
+// Truoc day ca 2 chieu dung CHUNG 1 object WiFiUDP tu 2 luong khac nhau -
+// day la 1 race condition thuc su (xem ghi chu dau file), khong chi la
+// van de hieu nang.
+WiFiUDP udpRx;
+WiFiUDP udpTx;
 
 // ================== PEER (UNICAST) TRACKING ==================
 IPAddress peerIP(0, 0, 0, 0);
@@ -84,6 +172,14 @@ const unsigned long HELLO_INTERVAL_MS = 2000; // gui lai HELLO moi 2s khi con da
 
 // Marker rieng cho goi HELLO (khong phai audio that, chi 2 byte nay)
 const uint16_t HELLO_MARKER = 0xFFFF;
+
+// peerIP/havePeer tu ban "TX QUEUE FIX" tro di duoc DOC tu networkSendTask
+// (chay tren core 0) trong khi van duoc GHI tu loop() chinh (khi hoc duoc
+// goi tin moi tu doi phuong) -> 2 luong khac nhau -> can 1 spinlock ngan
+// (portENTER_CRITICAL/portEXIT_CRITICAL) de tranh doc/ghi de chong len
+// nhau. Cac doan doc/ghi deu rat ngan (vai dong), khong co lenh cho/
+// block ben trong, nen khong lo bi "kep" lau.
+portMUX_TYPE peerMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Pins (KHONG DOI)
 #define I2S_PORT       I2S_NUM_0
@@ -101,11 +197,17 @@ const uint16_t HELLO_MARKER = 0xFFFF;
 
 #define PTT_PIN        17   // active HIGH
 
-// Audio config (KHONG DOI)
+// Audio config
 #define SAMPLE_RATE         16000
 #define DMA_BUF_LEN         256
 #define DMA_BUF_COUNT       6
-#define SAMPLES_PER_CHUNK   128
+
+// ROBUST-LINK FIX #2: tang tu 128 -> 256 mau/goi (8ms -> 16ms/goi @16kHz).
+// Giam mot nua so goi/giay (~125 -> ~62.5), giam mot nua chi phi 802.11
+// theo-tung-frame tren lien ket yeu, doi lai them ~8ms do tre moi khoi.
+// PHAI khop voi gia tri ben robot de 2 thiet bi hieu cung 1 khuon dang
+// goi tin.
+#define SAMPLES_PER_CHUNK   256
 
 int16_t sampleBuffer[SAMPLES_PER_CHUNK];
 
@@ -113,8 +215,10 @@ enum I2SMode { MODE_NONE, MODE_MIC_RX, MODE_SPEAKER_TX };
 I2SMode currentI2SMode = MODE_NONE;
 
 // ================== JITTER BUFFER (PLAYBACK SMOOTHING) ==================
-#define JITTER_SLOTS      10   // tang nhe tu 8 -> 10 de chiu duoc jitter nhieu hon
-#define PREBUFFER_SLOTS   4    // tang nhe tu 3 -> 4 (~32ms) truoc khi phat
+// Da tang nhe so slot de bu cho viec TX_QUEUE_LEN lon hon o ben gui co
+// the lam do tre bien thien nhieu hon khi WiFi phuc hoi tro lai.
+#define JITTER_SLOTS      12   // 12 x 16ms = ~192ms suc chua toi da
+#define PREBUFFER_SLOTS   5    // 5 x 16ms = ~80ms truoc khi bat dau phat
 
 int16_t  jitterBuf[JITTER_SLOTS][SAMPLES_PER_CHUNK];
 uint16_t jitterLen[JITTER_SLOTS];
@@ -129,7 +233,7 @@ int16_t  lastGoodChunk[SAMPLES_PER_CHUNK];
 uint16_t lastGoodLen = 0;
 bool haveLastGood = false;
 
-const int MAX_CONCEAL_CHUNKS = 3;      // toi da "bia" 3 khoi (~24ms) khi mat goi lien tiep
+const int MAX_CONCEAL_CHUNKS = 3;      // toi da "bia" 3 khoi khi mat goi lien tiep
 const float CONCEAL_UNDERRUN_GAIN = 0.4f; // am luong khi che giau underrun
 
 // ================== PLAYBACK GAIN (TANG AM LUONG LOA) ==================
@@ -167,6 +271,20 @@ void writeAmplifiedToSpeaker(const int16_t* buf, int count) {
   i2s_write(I2S_PORT, ampBuf, count * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
 } 
 
+// ================== TX QUEUE (XEM "CAP NHAT TX QUEUE FIX" O DAU FILE) ======
+// ROBUST-LINK FIX #2: tang tu 40 -> 60 goi. Vi moi goi gio la 16ms (thay
+// vi 8ms), 60 goi ~ 960ms do tre du phong truoc khi bat dau phai bo goi
+// cu - nhieu hon dang ke so voi 320ms cua ban truoc.
+#define TX_QUEUE_LEN 60
+
+struct AudioPacket {
+  uint16_t seq;
+  uint16_t len;                       // so mau thuc te (<= SAMPLES_PER_CHUNK)
+  int16_t  samples[SAMPLES_PER_CHUNK];
+};
+
+QueueHandle_t txQueue = NULL;
+
 // ================== FORWARD DECLARATIONS ==================
 bool isPttPressed();
 void jitterReset();
@@ -175,6 +293,7 @@ bool jitterPop(int16_t** dataOut, uint16_t* lenOut);
 void switchToMicMode();
 void switchToSpeakerMode();
 void sendHello();
+void networkSendTask(void *pvParameters);
 void setup();
 void loop();
 
@@ -276,10 +395,51 @@ void switchToSpeakerMode() {
 
 // Gui 1 goi "HELLO" (chi 2 byte marker) de doi phuong hoc duoc IP cua minh.
 // Luon gui broadcast (vi day chinh la co che de "kham pha" doi phuong).
+// Dung udpTx (chi gui) - xem "ROBUST-LINK FIX" #1 o dau file.
 void sendHello() {
-  udp.beginPacket(broadcastIP, UDP_PORT);
-  udp.write((uint8_t*)&HELLO_MARKER, sizeof(HELLO_MARKER));
-  udp.endPacket();
+  udpTx.beginPacket(broadcastIP, UDP_PORT);
+  udpTx.write((uint8_t*)&HELLO_MARKER, sizeof(HELLO_MARKER));
+  udpTx.endPacket();
+}
+
+// ================== NETWORK SEND TASK (TX QUEUE FIX) ==================
+// Chay rieng tren CORE 0, doc lap voi loop() (doc mic, chay tren CORE 1).
+// CHI lam 1 viec: rut goi tin am thanh ra khoi txQueue va gui di qua UDP
+// (qua udpTx - xem "ROBUST-LINK FIX" #1). Neu WiFi dang cham/yeu, vong
+// lap nay don gian se gui cham hon -> txQueue day len (do tre tang) -
+// hoan toan KHONG anh huong den nhip doc mic o loop().
+void networkSendTask(void *pvParameters) {
+  AudioPacket pkt;
+  uint8_t packetBuf[sizeof(uint16_t) + SAMPLES_PER_CHUNK * sizeof(int16_t)];
+
+  for (;;) {
+    if (xQueueReceive(txQueue, &pkt, portMAX_DELAY) != pdTRUE) {
+      continue;
+    }
+
+    memcpy(packetBuf, &pkt.seq, sizeof(uint16_t));
+    memcpy(packetBuf + sizeof(uint16_t), pkt.samples, pkt.len * sizeof(int16_t));
+    size_t packetLen = sizeof(uint16_t) + pkt.len * sizeof(int16_t);
+
+    portENTER_CRITICAL(&peerMux);
+    IPAddress dest = havePeer ? peerIP : broadcastIP;
+    portEXIT_CRITICAL(&peerMux);
+
+    // ROBUST-LINK FIX #4: giam tu 5 xuong 2 lan retry. txQueue da la lop
+    // dem chinh hap thu do tre - task gui khong can tu "khoa" lau nua.
+    const int MAX_SEND_RETRIES = 2;
+    bool sent = false;
+    for (int attempt = 0; attempt < MAX_SEND_RETRIES && !sent; attempt++) {
+      udpTx.beginPacket(dest, UDP_PORT);
+      udpTx.write(packetBuf, packetLen);
+      sent = udpTx.endPacket();
+      if (!sent) {
+        vTaskDelay(pdMS_TO_TICKS(2));
+      }
+    }
+    // Neu van that bai sau tung ay lan thu, danh mat goi nay - day gio
+    // la truong hop hiem (WiFi that su rat te trong thoi gian dai).
+  }
 }
 
 void setup() {
@@ -308,11 +468,33 @@ void setup() {
   // co san tren hau het cac module ESP32 pho thong).
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
 
+  // ROBUST-LINK FIX #3: ep radio chi dung 802.11b. Bitrate am thanh o
+  // day rat nho nen khong can toc do cao cua n/g; 802.11b dung dieu che
+  // cham hon nhung nhay hon nhieu, keo dai tam song su dung duoc ro ret.
+  // PHAI goi giong nhau tren CA 2 THIET BI (robot + tay cam) de van noi
+  // duoc voi nhau o cung 1 toc do da ep.
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+
   Serial.print("[TAY CAM] Da ket noi! IP: ");
   Serial.println(WiFi.localIP());
 
-  udp.begin(UDP_PORT);
+  // udpRx la socket duy nhat lang nghe tren UDP_PORT (dung de NHAN).
+  udpRx.begin(UDP_PORT);
   Serial.printf("[TAY CAM] Dang lang nghe UDP tren cong %d\n", UDP_PORT);
+
+  // Tao txQueue va task gui rieng tren CORE 0 - xem "CAP NHAT TX QUEUE FIX"
+  // o dau file. PHAI tao truoc khi loop() bat dau doc mic va day vao hang
+  // doi nay.
+  txQueue = xQueueCreate(TX_QUEUE_LEN, sizeof(AudioPacket));
+  xTaskCreatePinnedToCore(
+    networkSendTask,   // ham task
+    "NetSendTask",      // ten task (debug)
+    4096,                // stack size (byte)
+    NULL,                 // tham so truyen vao
+    1,                     // priority
+    NULL,                   // handle (khong can giu)
+    0                        // pin vao CORE 0 (cung phia voi WiFi/lwIP)
+  );
 
   switchToSpeakerMode();
 
@@ -353,17 +535,25 @@ void loop() {
         sampleBuffer[i] = (int16_t)s;
       }
 
-      // Goi tin = [uint16_t seq][int16_t samples...]
-      uint8_t packetBuf[sizeof(uint16_t) + SAMPLES_PER_CHUNK * sizeof(int16_t)];
-      memcpy(packetBuf, &txSeq, sizeof(uint16_t));
-      memcpy(packetBuf + sizeof(uint16_t), sampleBuffer, samplesRead * sizeof(int16_t));
-      size_t packetLen = sizeof(uint16_t) + samplesRead * sizeof(int16_t);
-      txSeq++;
+      // Thay vi gui thang qua UDP tai day (cach cu - de bi driver WiFi
+      // huy goi ngay khi song yeu, xem "CAP NHAT TX QUEUE FIX" o dau
+      // file), day goi tin vao txQueue de networkSendTask xu ly gui,
+      // hoan toan doc lap voi nhip doc mic o day.
+      AudioPacket pkt;
+      pkt.seq = txSeq++;
+      pkt.len = (uint16_t)samplesRead;
+      memcpy(pkt.samples, sampleBuffer, samplesRead * sizeof(int16_t));
 
-      IPAddress dest = havePeer ? peerIP : broadcastIP;
-      udp.beginPacket(dest, UDP_PORT);
-      udp.write(packetBuf, packetLen);
-      udp.endPacket();
+      if (xQueueSend(txQueue, &pkt, pdMS_TO_TICKS(20)) != pdTRUE) {
+        // txQueue van day sau khi doi them 20ms -> WiFi da yeu/mat lien
+        // tuc trong 1 khoang thoi gian dang ke (khong con la "hoi yeu
+        // mot chut" nua). Luc nay moi bat dau bo - va bo goi CU NHAT
+        // trong hang doi de nhuong cho goi vua thu am, uu tien am thanh
+        // gan hien tai hon la am thanh da qua cu.
+        AudioPacket discard;
+        xQueueReceive(txQueue, &discard, 0);
+        xQueueSend(txQueue, &pkt, 0);
+      }
     }
     Serial.println("[TAY CAM] Ket thuc phat (Finished transmitting)");
   }
@@ -387,23 +577,27 @@ void loop() {
       lastHelloSentMs = millis();
     }
 
-    // Hut het cac goi UDP dang cho
+    // Hut het cac goi UDP dang cho. Dung udpRx (chi nhan) - xem
+    // "ROBUST-LINK FIX" #1 o dau file.
     int packetSize;
-    while ((packetSize = udp.parsePacket()) > 0) {
-      IPAddress senderIP = udp.remoteIP();
+    while ((packetSize = udpRx.parsePacket()) > 0) {
+      IPAddress senderIP = udpRx.remoteIP();
       if (senderIP == WiFi.localIP()) {
         continue; // bo qua goi cua chinh minh (vd hello tu minh vong lai)
       }
 
       uint8_t rawBuf[sizeof(uint16_t) + SAMPLES_PER_CHUNK * sizeof(int16_t)];
-      int len = udp.read(rawBuf, sizeof(rawBuf));
+      int len = udpRx.read(rawBuf, sizeof(rawBuf));
       if (len < (int)sizeof(uint16_t)) continue; // goi loi/qua ngan
 
       // Bat ky goi hop le nao tu doi phuong deu giup ta hoc/lam moi IP
       // cua ho -> tu dong chuyen sang unicast, tu phuc hoi neu IP doi
-      // phuong thay doi giua chung.
+      // phuong thay doi giua chung. Duoc bao ve boi peerMux vi bien nay
+      // cung duoc doc tu networkSendTask (core khac) - xem "TX QUEUE FIX".
+      portENTER_CRITICAL(&peerMux);
       peerIP = senderIP;
       havePeer = true;
+      portEXIT_CRITICAL(&peerMux);
 
       uint16_t seq;
       memcpy(&seq, rawBuf, sizeof(uint16_t));
